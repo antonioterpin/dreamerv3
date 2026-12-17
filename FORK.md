@@ -124,24 +124,37 @@ deadlock. Agents without `precompile_policy` skip the step.
 
 ## Policy sync schedule (`jax.policy_sync_mode`, `jax.policy_sync_steps`)
 
-In parallel training the learner stages fresh policy parameters after every
-train step and upstream's actor installs them after its next `policy()`
-call, so a policy may change on any environment step. `jax.policy_sync_mode`
-(`dreamerv3/configs.yaml`, `embodied/jax/agent.py`) chooses when the actor
-installs staged parameters:
+The learner can transfer policy parameters after each train step. The actor
+installs only a fully transferred snapshot at the boundary selected by
+`jax.policy_sync_mode`:
 
-| mode | installs after |
+| mode | eligible policy calls |
 | --- | --- |
-| `immediate` (default) | every policy call; upstream behavior |
-| `episode` | a policy call in which any environment of the actor batch reports `is_last`; with one environment per actor batch (`run.envs: 1`, `run.actor_batch: 1`) each episode runs exactly one policy |
-| `steps` | every `jax.policy_sync_steps`-th policy call (each call serves one actor batch) |
+| `immediate` (default) | every call |
+| `episode` | calls in which any environment in the actor batch reports `is_last` |
+| `steps` | every `jax.policy_sync_steps`-th call |
 
-The installing call already dispatched with the previous parameters; the
-new ones take effect from the following call. In the scheduled modes the
-learner keeps the newest parameters staged (and releases the ones they
-replace), whereas `immediate` keeps upstream's rule of holding the first
-staged set until the actor takes it. The schedule counts actor policy calls,
-so with `run.actor_batch: 1` a step is one environment step.
+The installing call already dispatched with the active weights. When actor
+calls are serialized, the following call uses the snapshot installed by the
+previous call. Episode and step modes install only if a completed snapshot
+is available at the designated boundary. The learner and actor can each promote a completed
+transfer to the ready slot. This frees the transfer slot even if the actor
+has yet to install the ready weights. Immediate mode preserves the order of
+queued snapshots, and transfer readiness determines the installation timing.
+That timing can differ from upstream. Scheduled modes keep the newest
+completed snapshot. If the transfer
+slot stays occupied at the next learner step, that step skips staging.
+The schedule counts actor policy calls, so with `run.actor_batch: 1`
+one call serves one environment step.
+
+### Known limitation (F01)
+
+Each process in a multi-process JAX configuration checks its destination
+transfer readiness independently. Processes may promote and install
+snapshots at different times, so distributed replicas can use different
+policy generations. Validation covered single-process execution, including
+multiple GPUs in one process. Cross-process policy synchronization is
+outside the scope of this change.
 
 ## Running the fork's tests
 
