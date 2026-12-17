@@ -218,11 +218,7 @@ def test_learner_waits_for_warmup(monkeypatch: Any) -> None:
 
 
 def test_jax_warmup_compiles_real_shape_without_state_leaks() -> None:
-    """Verify jax warmup compiles real shape without state leaks.
-
-    Returns:
-        Result of the operation.
-    """
+    """Warm up the actor batch without changing its counters or sync state."""
     agent = object.__new__(JaxAgent)
     agent.obs_space = {
         "sensor": elements.Space(np.float32, (2,)),

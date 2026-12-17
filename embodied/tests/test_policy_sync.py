@@ -20,10 +20,14 @@ P = jax.sharding.PartitionSpec
 
 
 def _agent(mode: Any, steps: int = 1) -> Any:
-    """Create a JAX agent skeleton with a real policy path on one CPU device.
+    """Create a test agent whose scalar weight determines its action.
+
+    Args:
+        mode: Policy installation schedule.
+        steps: Number of policy calls between step-mode installations.
 
     Returns:
-        Agent configured for policy synchronization tests.
+        A CPU test agent with empty synchronization slots.
     """
     agent = object.__new__(JaxAgent)
     agent.jaxcfg = Options(policy_sync_mode=mode, policy_sync_steps=steps)
@@ -87,6 +91,15 @@ def _act(agent: Any, last: bool = False) -> Any:
 
 
 def _stage(agent: Any, value: Any) -> None:
+    """Stage test weights and wait for the transfer to finish.
+
+    The helper runs without a concurrent learner, so it can call the staging
+    method without acquiring the train lock.
+
+    Args:
+        agent: Test agent that owns the synchronization slots.
+        value: Scalar policy weight to stage.
+    """
     agent._stage_policy_sync({"w": jnp.float32(value)})
     jax.block_until_ready(agent.inflight_sync)
 
@@ -182,7 +195,7 @@ def test_steps_mode_installs_every_nth_call() -> None:
 
 
 def test_immediate_mode_preserves_order_and_bounds_pending_transfers() -> None:
-    """Keep one ready snapshot and one transfer while the actor uses old weights."""
+    """Keep the ready and in-flight snapshots in order and drop a third candidate."""
     agent = _agent("immediate")
     _stage(agent, 2.0)
     first = agent.inflight_sync
@@ -200,12 +213,16 @@ def test_immediate_mode_preserves_order_and_bounds_pending_transfers() -> None:
 
 
 def test_policy_keeps_active_weights_when_transfer_is_unready() -> None:
-    """Continue inference while a destination buffer is unready."""
+    """Use active weights and retain the queued transfer while it is unready."""
     agent = _agent("immediate")
 
     class Unready:
         def is_ready(self) -> bool:
-            """Keep the transfer pending."""
+            """Report an unfinished transfer.
+
+            Returns:
+                False, so the test can check that the actor leaves the transfer queued.
+            """
             return False
 
     pending = {"w": Unready()}
@@ -216,7 +233,7 @@ def test_policy_keeps_active_weights_when_transfer_is_unready() -> None:
 
 
 def test_scheduled_modes_keep_the_newest_ready_params() -> None:
-    """Replace the older ready snapshot at an episode boundary."""
+    """At an episode boundary, install the newest completed snapshot."""
     agent = _agent("episode")
     _stage(agent, 2.0)
     first = agent.inflight_sync["w"]

@@ -84,17 +84,21 @@ class Agent(embodied.Agent):
     def __init__(
         self, model: Any, obs_space: Any, act_space: Any, config: Any, jaxcfg: Any
     ) -> None:
-        """Initialize the agent.
+        """Initialize learner and actor state.
+
+        The actor starts with an initial policy snapshot and empty ready and
+        in-flight slots.
 
         Args:
-            model: Model value.
-            obs_space: Observation space value.
-            act_space: Act space value.
+            model: Model that defines training and policy computation.
+            obs_space: Observation spaces keyed by name.
+            act_space: Action spaces keyed by name.
             config: Runtime configuration.
-            jaxcfg: Jaxcfg value.
+            jaxcfg: Device, compilation, and policy synchronization options.
 
         Raises:
-            NotImplementedError: If the operation cannot be completed.
+            AssertionError: If the spaces or synchronization options are invalid.
+            NotImplementedError: If tensor parallelism spans multiple hosts.
         """
         assert not any(
             k.startswith("log/") for k in obs_space
@@ -342,10 +346,16 @@ class Agent(embodied.Agent):
     def precompile_policy(self, batch_size: Any) -> None:
         """Compile the train-mode policy for an actor batch before serving.
 
-        Runs one dummy batch through the public policy path and blocks until it
-        executed, so the first real request does not pay the compilation. The
-        dummy carry and actions are discarded, the action counter is restored,
-        and no pending learner sync may exist yet (call this before training).
+        Run and wait for one dummy call, discard its outputs, and restore the
+        action counter. Call before training, with both synchronization slots
+        empty.
+
+        Args:
+            batch_size: Number of observations in the actor batch.
+
+        Raises:
+            AssertionError: If either synchronization slot is occupied before
+                or after warmup.
         """
         obs = self._zeros(self.obs_space, (batch_size,))
         obs["is_first"].fill(True)
@@ -401,18 +411,23 @@ class Agent(embodied.Agent):
 
     @elements.timer.section("jaxagent_policy")
     def policy(self, carry: Any, obs: Any, mode: str = "train") -> tuple[Any, ...]:
-        """Handle policy.
+        """Run inference with the active policy weights.
+
+        After dispatch, check transfer readiness under the policy lock. At the
+        configured synchronization boundary, install a ready snapshot for the
+        next call. An unfinished transfer can remain queued across calls.
 
         Args:
-            carry: Carry value.
-            obs: Observation value.
-            mode: Mode value.
+            carry: Actor state from the previous policy call or initialization.
+            obs: Batch of observations keyed by observation space.
+            mode: Policy mode passed to the model.
 
         Returns:
-            Result of the operation.
+            Updated actor state, actions, and auxiliary policy outputs.
 
         Raises:
-            Exception: If the operation cannot be completed.
+            Exception: If policy inference is disabled.
+            AssertionError: If observations or policy outputs fail validation.
         """
         if not self.jaxcfg.enable_policy:
             raise Exception("Policy not available when enable_policy=False")
@@ -463,14 +478,23 @@ class Agent(embodied.Agent):
 
     @elements.timer.section("jaxagent_train")
     def train(self, carry: Any, data: Any) -> tuple[Any, ...]:
-        """Train state.
+        """Advance the learner by one batch.
+
+        Hold the train lock through dispatch and policy staging so checkpoint
+        loading cannot interleave with either. Stage the policy weights used
+        by this step if policy inference is enabled and the transfer slot is free.
 
         Args:
-            carry: Carry value.
-            data: Data to process.
+            carry: Learner state from the previous step or initialization.
+            data: Training batch with a seed entry, which this call removes.
 
         Returns:
-            Result of the operation.
+            Updated learner state, plus the previous step's outputs and
+            metrics. The first call returns empty outputs and metrics.
+
+        Raises:
+            KeyError: If the batch has no seed.
+            AssertionError: If the batch keys do not match the training spaces.
         """
         seed = data.pop("seed")
         assert sorted(data.keys()) == sorted(self.spaces.keys()), (
@@ -603,11 +627,19 @@ class Agent(embodied.Agent):
 
     @elements.timer.section("jaxagent_load")
     def load(self, data: Any, regex: Any | None = None) -> None:
-        """Load state.
+        """Restore learner state and counters from a checkpoint.
+
+        Acquire the train lock before the policy lock. If policy inference is
+        enabled, discard both queued snapshots and rebuild the active policy
+        from the restored learner parameters.
 
         Args:
-            data: Data to process.
-            regex: Regex value.
+            data: Checkpoint parameters and update, batch, and action counters.
+            regex: Optional pattern selecting which parameter keys to restore.
+
+        Raises:
+            AssertionError: If parameters are empty or a full restore has
+                incompatible parameter shapes.
         """
         params = data["params"]
         assert params, "Expected checkpoint parameters to be non-empty."
@@ -684,7 +716,12 @@ class Agent(embodied.Agent):
         raise NotImplementedError(mode)
 
     def _promote_policy_sync(self) -> None:
-        """Promote a completed transfer while holding the policy lock."""
+        """Move a fully transferred snapshot into the ready slot.
+
+        The caller holds the policy lock. Leave an unfinished transfer queued.
+        Immediate mode preserves an occupied ready slot. Episode and step modes
+        replace it with the newer completed snapshot.
+        """
         staged = self.inflight_sync
         if staged is None:
             return
@@ -702,7 +739,17 @@ class Agent(embodied.Agent):
         jax.tree.map(lambda x: x.delete(), stale)
 
     def _stage_policy_sync(self, params: Any) -> None:
-        """Submit at most one transfer while the learner holds the train lock."""
+        """Submit a policy snapshot if the transfer slot is free.
+
+        The caller holds the train lock, which serializes staging with checkpoint
+        loading. Check for promotion and publish the transfer under the policy
+        lock. Submit the device copy outside the policy lock. If a transfer is
+        still queued after the promotion check, release the candidate.
+
+        Args:
+            params: Policy parameter arrays used by the dispatched learner step,
+                on the training devices.
+        """
         with self.policy_lock:
             self._promote_policy_sync()
             occupied = self.inflight_sync is not None
