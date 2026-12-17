@@ -143,6 +143,15 @@ slot stays occupied at the next learner step, that step skips staging.
 The schedule counts actor policy calls, so with `run.actor_batch: 1`
 one call serves one environment step.
 
+### Known limitation (F01)
+
+Each process in a multi-process JAX configuration checks its destination
+transfer readiness independently. Processes may promote and install
+snapshots at different times, so distributed replicas can use different
+policy generations. Validation covered single-process execution, including
+multiple GPUs in one process. Cross-process policy synchronization is
+outside the scope of this change.
+
 ## Running the fork's tests
 
 The tests added by this fork live next to the upstream ones under
