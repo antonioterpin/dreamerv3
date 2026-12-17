@@ -44,6 +44,7 @@ def _agent(mode: Any, steps: int = 1) -> Any:
     agent.policy_lock = threading.Lock()
     agent.n_actions = elements.Counter()
     agent.pending_sync = None
+    agent.inflight_sync = None
     agent.policy_params_sharding = {"w": agent.policy_mirrored}
     agent.policy_params = internal.move(
         {"w": jnp.float32(1.0)}, agent.policy_params_sharding
@@ -87,6 +88,7 @@ def _act(agent: Any, last: bool = False) -> Any:
 
 def _stage(agent: Any, value: Any) -> None:
     agent._stage_policy_sync({"w": jnp.float32(value)})
+    jax.block_until_ready(agent.inflight_sync)
 
 
 def test_options_default_to_upstream_behavior() -> None:
@@ -179,34 +181,49 @@ def test_steps_mode_installs_every_nth_call() -> None:
     assert _act(agent) == 3.0, "Expected act(agent) to equal 3.0."
 
 
-def test_immediate_mode_keeps_the_first_staged_params() -> None:
-    """Verify immediate mode keeps the first staged parameters."""
+def test_immediate_mode_preserves_order_and_bounds_pending_transfers() -> None:
+    """Keep one ready snapshot and one transfer while the actor uses old weights."""
     agent = _agent("immediate")
     _stage(agent, 2.0)
-    first = agent.pending_sync["w"]
-    newer = {"w": jnp.float32(3.0)}
-    agent._stage_policy_sync(newer)
-    assert (
-        agent.pending_sync["w"] is first
-    ), "Expected agent pending sync w to be first."
-    assert newer["w"].is_deleted(), "the dropped params are released"
-    assert (
-        _act(agent) == 1.0 and _act(agent) == 2.0
-    ), "Expected all parts of the _act(agent) == 1.0 and _act(agent) == 2.0 invariant to hold."
+    first = agent.inflight_sync
+    _stage(agent, 3.0)
+    second = agent.inflight_sync
+    assert agent.pending_sync is first
+    assert second is not None
+
+    newest = {"w": jnp.float32(4.0)}
+    agent._stage_policy_sync(newest)
+    assert agent.pending_sync is first
+    assert agent.inflight_sync is second
+    assert newest["w"].is_deleted()
+    assert [_act(agent) for _ in range(3)] == [1.0, 2.0, 3.0]
 
 
-def test_scheduled_modes_keep_the_newest_staged_params() -> None:
-    """Verify scheduled modes keep the newest staged parameters."""
+def test_policy_keeps_active_weights_when_transfer_is_unready() -> None:
+    """Continue inference while a destination buffer is unready."""
+    agent = _agent("immediate")
+
+    class Unready:
+        def is_ready(self) -> bool:
+            """Keep the transfer pending."""
+            return False
+
+    pending = {"w": Unready()}
+    agent.inflight_sync = pending
+    assert _act(agent) == 1.0
+    assert agent.inflight_sync is pending
+    assert agent.pending_sync is None
+
+
+def test_scheduled_modes_keep_the_newest_ready_params() -> None:
+    """Replace the older ready snapshot at an episode boundary."""
     agent = _agent("episode")
     _stage(agent, 2.0)
-    first = agent.pending_sync["w"]
+    first = agent.inflight_sync["w"]
     _stage(agent, 3.0)
-    assert first.is_deleted(), "the replaced staged params are released"
-    assert (
-        float(agent.pending_sync["w"]) == 3.0
-    ), "Expected float(agent pending sync w) to equal 3.0."
-    assert _act(agent, last=True) == 1.0, "Expected act(agent, last=True) to equal 1.0."
-    assert _act(agent) == 3.0, "the episode starts with the newest params"
+    assert _act(agent, last=True) == 1.0
+    assert first.is_deleted()
+    assert _act(agent) == 3.0
 
 
 def test_precompile_does_not_disturb_scheduled_sync() -> None:

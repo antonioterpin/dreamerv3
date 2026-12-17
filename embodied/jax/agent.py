@@ -272,6 +272,7 @@ class Agent(embodied.Agent):
         self.pending_outs = None
         self.pending_mets = None
         self.pending_sync = None
+        self.inflight_sync = None
 
         if self.jaxcfg.enable_policy:
             policy_params = {k: self.params[k].copy() for k in self.policy_keys}
@@ -351,7 +352,7 @@ class Agent(embodied.Agent):
         carry = self.init_policy(batch_size)
         with self.policy_lock:
             assert (
-                self.pending_sync is None
+                self.pending_sync is None and self.inflight_sync is None
             ), "Policy warmup must run before learner policy synchronization."
         with self.n_actions.lock:
             action_index = self.n_actions.value
@@ -363,7 +364,7 @@ class Agent(embodied.Agent):
                 self.n_actions.value = action_index
         with self.policy_lock:
             assert (
-                self.pending_sync is None
+                self.pending_sync is None and self.inflight_sync is None
             ), "Policy warmup must not consume or change pending policy state."
 
     def init_train(self, batch_size: Any) -> Any:
@@ -439,6 +440,7 @@ class Agent(embodied.Agent):
             # The parameters staged by the learner take effect from the next policy
             # call on; this call already dispatched with the current ones.
             with self.policy_lock:
+                self._promote_policy_sync()
                 if self.pending_sync and sync_due:
                     old = self.policy_params
                     self.policy_params = self.pending_sync
@@ -475,9 +477,9 @@ class Agent(embodied.Agent):
             sorted(data.keys()),
             sorted(self.spaces.keys()),
         )
-        allo = {k: v for k, v in self.params.items() if k in self.policy_keys}
-        dona = {k: v for k, v in self.params.items() if k not in self.policy_keys}
         with self.train_lock:
+            allo = {k: v for k, v in self.params.items() if k in self.policy_keys}
+            dona = {k: v for k, v in self.params.items() if k not in self.policy_keys}
             with elements.timer.section("jit_train"):
                 with jax.profiler.StepTraceAnnotation(
                     "train", step_num=int(self.n_updates)
@@ -485,10 +487,10 @@ class Agent(embodied.Agent):
                     self.params, carry, outs, mets = self._train(
                         dona, allo, seed, carry, data
                     )
-        self.n_updates.increment()
+            self.n_updates.increment()
 
-        if self.jaxcfg.enable_policy:
-            self._stage_policy_sync({k: allo[k] for k in self.policy_keys})
+            if self.jaxcfg.enable_policy:
+                self._stage_policy_sync(allo)
 
         return_outs = {}
         if self.pending_outs:
@@ -644,7 +646,11 @@ class Agent(embodied.Agent):
                 self.params = loaded
 
             if self.jaxcfg.enable_policy:
-                jax.tree.map(lambda x: x.delete(), self.policy_params)
+                jax.tree.map(
+                    lambda x: x.delete(),
+                    (self.policy_params, self.pending_sync, self.inflight_sync),
+                )
+                self.pending_sync = self.inflight_sync = None
                 policy_params = {k: self.params[k].copy() for k in self.policy_keys}
                 self.policy_params = internal.move(
                     policy_params, self.policy_params_sharding
@@ -677,27 +683,35 @@ class Agent(embodied.Agent):
             return (counter + 1) % self.jaxcfg.policy_sync_steps == 0
         raise NotImplementedError(mode)
 
-    def _stage_policy_sync(self, params: Any) -> None:
-        """Stage the policy parameters a train step started from for the actor.
-
-        Args:
-          params: The policy-key parameters on the train devices.
-        """
-        if self.jaxcfg.policy_sync_mode == "immediate":
-            # Upstream behavior: staged parameters stay until the actor installs
-            # them; newer ones are dropped meanwhile.
-            if not self.pending_sync:
-                self.pending_sync = internal.move(params, self.policy_params_sharding)
-            else:
-                jax.tree.map(lambda x: x.delete(), params)
+    def _promote_policy_sync(self) -> None:
+        """Promote a completed transfer while holding the policy lock."""
+        staged = self.inflight_sync
+        if staged is None:
             return
-        # The scheduled modes install at a later point, so the newest parameters
-        # replace whatever was staged before.
+        if (
+            self.pending_sync is not None
+            and self.jaxcfg.policy_sync_mode == "immediate"
+        ):
+            return
+        if not all(x.is_ready() for x in jax.tree.leaves(staged)):
+            return
+
+        # Scheduled modes keep the newest completed snapshot.
+        stale, self.pending_sync = self.pending_sync, staged
+        self.inflight_sync = None
+        jax.tree.map(lambda x: x.delete(), stale)
+
+    def _stage_policy_sync(self, params: Any) -> None:
+        """Submit at most one transfer while the learner holds the train lock."""
+        with self.policy_lock:
+            self._promote_policy_sync()
+            occupied = self.inflight_sync is not None
+        if occupied:
+            jax.tree.map(lambda x: x.delete(), params)
+            return
         staged = internal.move(params, self.policy_params_sharding)
         with self.policy_lock:
-            stale, self.pending_sync = self.pending_sync, staged
-        if stale:
-            jax.tree.map(lambda x: x.delete(), stale)
+            self.inflight_sync = staged
 
     def _take_outs(self, outs: Any) -> Any:
         outs = jax.tree.map(lambda x: x.__array__(), outs)

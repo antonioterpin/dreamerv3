@@ -235,6 +235,7 @@ def test_jax_warmup_compiles_real_shape_without_state_leaks() -> None:
     agent.policy_lock = threading.Lock()
     agent.n_actions = elements.Counter(17)
     agent.pending_sync = None
+    agent.inflight_sync = None
     traces, observations, modes = [], [], []
 
     @jax.jit
