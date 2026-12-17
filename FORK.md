@@ -134,11 +134,15 @@ installs only a fully transferred snapshot at the boundary selected by
 | `episode` | calls in which any environment in the actor batch reports `is_last` |
 | `steps` | every `jax.policy_sync_steps`-th call |
 
-The installing call already dispatched with the active weights. The next call
-uses the installed weights. The learner and actor can each promote a completed
+The installing call already dispatched with the active weights. When actor
+calls are serialized, the following call uses the snapshot installed by the
+previous call. Episode and step modes install only if a completed snapshot
+is available at the designated boundary. The learner and actor can each promote a completed
 transfer to the ready slot. This frees the transfer slot even if the actor
-has yet to install the ready weights. Immediate mode retains the first ready
-snapshot. Scheduled modes keep the newest completed snapshot. If the transfer
+has yet to install the ready weights. Immediate mode preserves the order of
+queued snapshots, and transfer readiness determines the installation timing.
+That timing can differ from upstream. Scheduled modes keep the newest
+completed snapshot. If the transfer
 slot stays occupied at the next learner step, that step skips staging.
 The schedule counts actor policy calls, so with `run.actor_batch: 1`
 one call serves one environment step.

@@ -413,9 +413,10 @@ class Agent(embodied.Agent):
     def policy(self, carry: Any, obs: Any, mode: str = "train") -> tuple[Any, ...]:
         """Run inference with the active policy weights.
 
-        After dispatch, check transfer readiness under the policy lock. At the
-        configured synchronization boundary, install a ready snapshot for the
-        next call. An unfinished transfer can remain queued across calls.
+        After dispatch, check transfer readiness under the policy lock. Install
+        only if a completed snapshot is available at the configured boundary.
+        When actor calls are serialized, the following call uses the snapshot
+        installed by this call. Unfinished transfers can remain queued.
 
         Args:
             carry: Actor state from the previous policy call or initialization.
