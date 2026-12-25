@@ -56,6 +56,21 @@ def test_episode_clock_and_replay(monkeypatch):
     ), "Closed-loop schema must be unchanged."
 
 
+def test_existing_elapsed_time(monkeypatch):
+    """Preserve the environment's clock and observation space."""
+    space = elements.Space(np.float32, (), 0, 100)
+    obs = {"elapsed_time": np.float32(7), "is_first": True}
+    env = SimpleNamespace(obs_space={"elapsed_time": space}, step=lambda _: obs)
+
+    def unexpected_clock():
+        pytest.fail("The environment already provides elapsed time.")
+
+    monkeypatch.setattr(wrappers, "time", SimpleNamespace(monotonic=unexpected_clock))
+    wrapped = wrappers.EpisodeTime(env)
+    assert wrapped.obs_space["elapsed_time"] is space, "Preserve the declared space."
+    assert wrapped.step({}) is obs, "Preserve the original observation."
+
+
 @pytest.mark.parametrize(
     "elapsed,first,last,expected",
     [
@@ -125,7 +140,9 @@ def test_policy_and_training(open_loop):
     assert (
         state["val/mlp/linear0/kernel"].shape[0] == latent_size
     ), "Critic must remain latent-conditioned."
-    assert "loss/elapsed_time" not in metrics, "Time must not be reconstructed."
+    assert ("loss/elapsed_time" in metrics) == open_loop, "Time is an observation."
+    if open_loop:
+        assert np.isfinite(metrics["loss/elapsed_time"]), "Time loss must be finite."
     assert model.pol.fp32 == open_loop, "Only the open-loop actor uses FP32."
     assert not model.val.fp32, "Critic precision must remain unchanged."
     _, (_, report) = jax.jit(lambda s, c, d: nj.pure(model.report)(s, c, d, seed=3))(

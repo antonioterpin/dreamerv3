@@ -41,18 +41,12 @@ class EpisodeTime(Wrapper):
     """Measure elapsed seconds from the first observation of each episode."""
 
     def __init__(self, env: Any) -> None:
-        """Initialize an independent monotonic clock for this environment.
-
-        Raises:
-            ValueError: If the wrapped environment already declares elapsed_time.
-        """
+        """Initialize an independent monotonic clock if needed."""
         super().__init__(env)
-        if "elapsed_time" in env.obs_space:
-            raise ValueError("The elapsed_time observation key is reserved.")
-        self._obs_space = {
-            **env.obs_space,
-            "elapsed_time": elements.Space(np.float32, (), 0, np.inf),
-        }
+        self._obs_space = dict(env.obs_space)
+        self._obs_space.setdefault(
+            "elapsed_time", elements.Space(np.float32, (), 0, np.inf)
+        )
         self._epoch = None
 
     @property
@@ -71,6 +65,8 @@ class EpisodeTime(Wrapper):
             Environment observation with elapsed seconds.
         """
         obs = self.env.step(action)
+        if "elapsed_time" in obs:
+            return obs
         now = time.monotonic()
         if obs["is_first"] or self._epoch is None:
             self._epoch = now
