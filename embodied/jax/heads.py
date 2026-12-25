@@ -18,6 +18,7 @@ f32 = jnp.float32
 class MLPHead(nj.Module):
     """Represent mlphead."""
 
+    fp32: bool = False
     units: int = 1024
     layers: int = 5
     act: str = "silu"
@@ -34,7 +35,12 @@ class MLPHead(nj.Module):
             output: Output value.
             hkw: Hkw value.
         """
-        shared = dict(bias=self.bias, winit=self.winit, binit=self.binit)
+        shared = dict(
+            bias=self.bias,
+            winit=self.winit,
+            binit=self.binit,
+            fp32=self.fp32,
+        )
         mkw = dict(**shared, act=self.act, norm=self.norm)
         hkw = dict(**shared, **hkw)
         self.mlp = nets.MLP(
@@ -105,6 +111,7 @@ class DictHead(nj.Module):
 class Head(nj.Module):
     """Represent head."""
 
+    fp32: bool = False
     minstd: float = 1.0
     maxstd: float = 1.0
     unimix: float = 0.0
@@ -128,7 +135,7 @@ class Head(nj.Module):
             space = elements.Space(f32, shape, 0.0, 1.0)
         self.space = space
         self.impl = output
-        self.kw = {**kw, "outscale": self.outscale}
+        self.kw = {**kw, "outscale": self.outscale, "fp32": self.fp32}
 
     def __call__(self, x: Any) -> Any:
         """Apply the head.
@@ -144,7 +151,9 @@ class Head(nj.Module):
         """
         if not hasattr(self, self.impl):
             raise NotImplementedError(self.impl)
-        x = nets.ensure_dtypes(x)
+        x = nets.ensure_dtypes(
+            x, f32 if self.fp32 else None, f32 if self.fp32 else None
+        )
         output = getattr(self, self.impl)(x)
         if self.space.shape:
             output = outs.Agg(output, len(self.space.shape), jnp.sum)

@@ -171,3 +171,17 @@ python -m pytest embodied/tests/test_configs.py embodied/tests/test_from_gym.py 
     embodied/tests/test_policy_precompile.py \
     embodied/tests/test_policy_sync.py
 ```
+
+## Open-loop actor (`agent.open_loop`)
+
+When enabled, Dreamer measures elapsed seconds from each environment's first
+observation using a local monotonic clock. The scalar timestamp is stored with
+replay observations, and only the actor consumes it. The actor uses FP32
+through its existing MLP and distribution heads, with the default JAX matrix
+multiplication precision. Imagination evaluates the actor over a sequence of
+times before rolling out the RSSM with those actions. It repeats contiguous
+valid recorded increments when the future replay suffix is short, falls back
+to the latest valid same-episode increment or batch mean, and holds time
+constant if no valid increments exist. Open-loop and closed-loop actor input
+shapes and replay schemas differ, so switching modes requires a new replay
+and compatible checkpoint parameters. The option defaults to `False`.

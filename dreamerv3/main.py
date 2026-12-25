@@ -347,6 +347,8 @@ def wrap_env(env: Any, config: Any) -> Any:
     for name, space in env.act_space.items():
         if not space.discrete:
             env = embodied.wrappers.NormalizeAction(env, name)
+    if config.agent.open_loop:
+        env = embodied.wrappers.EpisodeTime(env)
     env = embodied.wrappers.UnifyDtypes(env)
     env = embodied.wrappers.CheckSpaces(env)
     for name, space in env.act_space.items():

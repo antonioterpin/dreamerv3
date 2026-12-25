@@ -50,6 +50,8 @@ class Agent(embodied.jax.Agent):
         self.config = config
 
         exclude = ("is_first", "is_last", "is_terminal", "reward")
+        if config.open_loop:
+            exclude += ("elapsed_time",)
         enc_space = {k: v for k, v in obs_space.items() if k not in exclude}
         dec_space = {k: v for k, v in obs_space.items() if k not in exclude}
         self.enc = {
@@ -83,7 +85,13 @@ class Agent(embodied.jax.Agent):
 
         d1, d2 = config.policy_dist_disc, config.policy_dist_cont
         outs = {k: d1 if v.discrete else d2 for k, v in act_space.items()}
-        self.pol = embodied.jax.MLPHead(act_space, outs, **config.policy, name="pol")
+        self.pol = embodied.jax.MLPHead(
+            act_space,
+            outs,
+            **config.policy,
+            name="pol",
+            fp32=config.open_loop,
+        )
 
         self.val = embodied.jax.MLPHead(scalar, **config.value, name="val")
         self.slowval = embodied.jax.SlowModel(
@@ -214,7 +222,12 @@ class Agent(embodied.jax.Agent):
         dec_entry = {}
         if dec_carry:
             dec_carry, dec_entry, recons = self.dec(dec_carry, feat, reset, **kw)
-        policy = self.pol(self.feat2tensor(feat), bdims=1)
+        inp = (
+            obs["elapsed_time"][..., None]
+            if self.config.open_loop
+            else self.feat2tensor(feat)
+        )
+        policy = self.pol(inp, bdims=1)
         act = sample(policy)
         out = {}
         out["finite"] = elements.tree.flatdict(
@@ -312,15 +325,23 @@ class Agent(embodied.jax.Agent):
         K = min(self.config.imag_last or T, T)
         H = self.config.imag_length
         starts = self.dyn.starts(dyn_entries, dyn_carry, K)
-        policyfn = lambda feat: sample(self.pol(self.feat2tensor(feat), 1))
-        _, imgfeat, imgprevact = self.dyn.imagine(starts, policyfn, H, training)
+        if self.config.open_loop:
+            imgtime = imagination_times(obs, K, H)
+            policy = self.pol(imgtime[..., None], 2)
+            imgact = sample(policy)
+            actions = jax.tree.map(lambda x: x[:, :-1], imgact)
+            _, imgfeat, _ = self.dyn.imagine(starts, actions, H, training)
+        else:
+            policyfn = lambda feat: sample(self.pol(self.feat2tensor(feat), 1))
+            _, imgfeat, imgprevact = self.dyn.imagine(starts, policyfn, H, training)
         first = jax.tree.map(
             lambda x: x[:, -K:].reshape((B * K, 1, *x.shape[2:])), repfeat
         )
         imgfeat = concat([sg(first, skip=self.config.ac_grads), sg(imgfeat)], 1)
-        lastact = policyfn(jax.tree.map(lambda x: x[:, -1], imgfeat))
-        lastact = jax.tree.map(lambda x: x[:, None], lastact)
-        imgact = concat([imgprevact, lastact], 1)
+        if not self.config.open_loop:
+            lastact = policyfn(jax.tree.map(lambda x: x[:, -1], imgfeat))
+            lastact = jax.tree.map(lambda x: x[:, None], lastact)
+            imgact = concat([imgprevact, lastact], 1)
         assert all(
             x.shape[:2] == (B * K, H + 1) for x in jax.tree.leaves(imgfeat)
         ), "Expected every element to satisfy that x shape[:2] to equal (B * K, H + 1)."
@@ -332,7 +353,7 @@ class Agent(embodied.jax.Agent):
             imgact,
             self.rew(inp, 2).pred(),
             self.con(inp, 2).prob(1),
-            self.pol(inp, 2),
+            policy if self.config.open_loop else self.pol(inp, 2),
             self.val(inp, 2),
             self.slowval(inp, 2),
             self.retnorm,
@@ -549,6 +570,56 @@ class Agent(embodied.jax.Agent):
             sched = optax.join_schedules([ramp, sched], [warmup])
         chain.append(optax.scale_by_learning_rate(sched))
         return optax.chain(*chain)
+
+
+def imagination_times(obs: Any, starts: int, horizon: int) -> Any:
+    """Construct elapsed times from contiguous replay increments.
+
+    Repeat the valid future prefix, or use the latest same-episode increment.
+    Fall back to the batch mean, or zero when no increment is available.
+
+    Returns:
+        Float32 timestamps of shape (batch * starts, horizon + 1).
+    """
+    elapsed = f32(obs["elapsed_time"])
+    B, T = elapsed.shape
+    delta = elapsed[:, 1:] - elapsed[:, :-1]
+    valid = (
+        jnp.isfinite(delta)
+        & (delta > 0)
+        & ~obs["is_first"][:, 1:]
+        & ~obs["is_last"][:, :-1]
+    )
+    delta = jnp.where(valid, delta, 0)
+    # Append a sentinel so even one-transition sequences have a safe gather.
+    delta = jnp.pad(delta, ((0, 0), (0, 1)))
+    valid = jnp.pad(valid, ((0, 0), (0, 1)))
+    start = jnp.arange(T - starts, T)
+    offsets = jnp.arange(horizon)
+    indices = jnp.minimum(start[:, None] + offsets, T - 1)
+    lengths = jnp.cumprod(valid[:, indices], axis=-1).sum(-1)
+    cyclic = start[None, :, None] + offsets % jnp.maximum(lengths[..., None], 1)
+    future = jnp.take_along_axis(delta[:, None, :], cyclic, axis=-1)
+
+    # Look backwards only within the current episode for empty future prefixes.
+    episode = jnp.cumsum(obs["is_first"], axis=1)
+    positions = jnp.arange(T)
+    historical = (
+        valid[:, None, :]
+        & (positions < start[:, None])
+        & (episode[:, None, :] == episode[:, start, None])
+    )
+    latest = jnp.max(jnp.where(historical, positions, -1), axis=-1)
+    batch_mean = delta.sum() / jnp.maximum(valid.sum(), 1)
+    fallback = jnp.where(
+        latest >= 0,
+        jnp.take_along_axis(delta, jnp.maximum(latest, 0), axis=1),
+        batch_mean,
+    )
+    increments = jnp.where(lengths[..., None] > 0, future, fallback[..., None])
+    initial = elapsed[:, start, None]
+    times = jnp.concatenate([initial, initial + jnp.cumsum(increments, -1)], -1)
+    return times.reshape(B * starts, horizon + 1)
 
 
 def imag_loss(
