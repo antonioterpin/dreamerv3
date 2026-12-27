@@ -468,6 +468,8 @@ class Embed(nj.Module):
 class Linear(nj.Module):
     """Represent linear."""
 
+    fp32: bool = False
+
     bias: bool = True
     winit: str | Callable = Initializer("trunc_normal")
     binit: str | Callable = Initializer("zeros")
@@ -490,7 +492,7 @@ class Linear(nj.Module):
         Returns:
             Result produced by the operation.
         """
-        ensure_dtypes(x)
+        ensure_dtypes(x, f32 if self.fp32 else None, f32 if self.fp32 else None)
         size = math.prod(self.units)
         shape = (x.shape[-1], size)
         x = x @ self.value("kernel", self._scaled_winit, shape).astype(x.dtype)
@@ -672,6 +674,8 @@ class Conv3D(nj.Module):
 class Norm(nj.Module):
     """Represent norm."""
 
+    fp32: bool = False
+
     axis: tuple = (-1,)
     eps: float = 1e-4
     scale: bool = True
@@ -700,7 +704,7 @@ class Norm(nj.Module):
         Raises:
             NotImplementedError: If the operation cannot be completed.
         """
-        ensure_dtypes(x)
+        ensure_dtypes(x, f32 if self.fp32 else None, f32 if self.fp32 else None)
         dtype = x.dtype
         x = f32(x)
         axis = [a % x.ndim for a in self.axis]
@@ -969,6 +973,8 @@ class DictEmbed(nj.Module):
 class MLP(nj.Module):
     """Represent mlp."""
 
+    fp32: bool = False
+
     act: str = "silu"
     norm: str = "rms"
     bias: bool = True
@@ -984,7 +990,12 @@ class MLP(nj.Module):
         """
         self.layers = layers
         self.units = units
-        self.kw = dict(bias=self.bias, winit=self.winit, binit=self.binit)
+        self.kw = dict(
+            bias=self.bias,
+            winit=self.winit,
+            binit=self.binit,
+            fp32=self.fp32,
+        )
 
     def __call__(self, x: Any) -> Any:
         """Apply the mlp.
@@ -996,11 +1007,11 @@ class MLP(nj.Module):
             Result produced by the operation.
         """
         shape = x.shape[:-1]
-        x = x.astype(COMPUTE_DTYPE)
+        x = x.astype(f32 if self.fp32 else COMPUTE_DTYPE)
         x = x.reshape([-1, x.shape[-1]])
         for i in range(self.layers):
             x = self.sub(f"linear{i}", Linear, self.units, **self.kw)(x)
-            x = self.sub(f"norm{i}", Norm, self.norm)(x)
+            x = self.sub(f"norm{i}", Norm, self.norm, fp32=self.fp32)(x)
             x = act(self.act)(x)
         x = x.reshape((*shape, x.shape[-1]))
         return x
