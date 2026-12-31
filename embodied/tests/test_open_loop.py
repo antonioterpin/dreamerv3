@@ -119,14 +119,26 @@ def test_encode_time(num_frequencies, shape):
         _config(True).update({"agent.num_frequencies": num_frequencies}).agent
     )
     result = jax.jit(model._encode_time)(elapsed)
-    assert result.dtype == jnp.float32, result.dtype
+    assert (
+        result.dtype == jnp.float32
+    ), f"Expected FP32 time features, got {result.dtype}."
     if num_frequencies == 0:
-        np.testing.assert_array_equal(result, elapsed[..., None])
+        np.testing.assert_array_equal(
+            result,
+            elapsed[..., None],
+            err_msg="Zero frequencies must preserve scalar elapsed time.",
+        )
     else:
         frequencies = np.geomspace(lo, hi, num_frequencies)
         phase = 2 * np.pi * elapsed[..., None] * frequencies
         expected = np.concatenate([np.sin(phase), np.cos(phase)], axis=-1)
-        np.testing.assert_allclose(result, expected, atol=5e-6, rtol=1e-5)
+        np.testing.assert_allclose(
+            result,
+            expected,
+            atol=5e-6,
+            rtol=1e-5,
+            err_msg="Expected logarithmically spaced sine features followed by cosine features.",
+        )
 
 
 @pytest.mark.parametrize(
@@ -177,9 +189,10 @@ def test_policy_and_training(open_loop, num_frequencies):
     policy_kernel = state["pol/mlp/linear0/kernel"]
     rssm = cfg.agent.dyn.rssm
     latent_size = rssm.deter + rssm.stoch * rssm.classes
-    assert policy_kernel.shape[0] == (
-        max(1, 2 * num_frequencies) if open_loop else latent_size
-    ), policy_kernel.shape
+    expected_input_size = max(1, 2 * num_frequencies) if open_loop else latent_size
+    assert (
+        policy_kernel.shape[0] == expected_input_size
+    ), f"Expected actor input size {expected_input_size}, got {policy_kernel.shape[0]}."
     assert (
         state["val/mlp/linear0/kernel"].shape[0] == latent_size
     ), "Critic must remain latent-conditioned."
