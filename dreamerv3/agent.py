@@ -44,10 +44,28 @@ class Agent(embodied.jax.Agent):
             obs_space: Observation space value.
             act_space: Act space value.
             config: Runtime configuration.
+
+        Raises:
+            ValueError: If the open-loop frequency configuration is invalid.
         """
         self.obs_space = obs_space
         self.act_space = act_space
         self.config = config
+        if config.open_loop:
+            num = config.num_frequencies
+            if (
+                isinstance(num, (bool, np.bool_))
+                or not isinstance(num, (int, np.integer))
+                or num < 0
+            ):
+                raise ValueError("num_frequencies must be a nonnegative integer.")
+            if num and not (
+                0 < config.min_frequency <= config.max_frequency
+                and np.isfinite(config.max_frequency)
+            ):
+                raise ValueError(
+                    "Frequency bounds must be finite, positive, and ordered."
+                )
 
         exclude = ("is_first", "is_last", "is_terminal", "reward")
         enc_space = {k: v for k, v in obs_space.items() if k not in exclude}
@@ -221,7 +239,7 @@ class Agent(embodied.jax.Agent):
         if dec_carry:
             dec_carry, dec_entry, recons = self.dec(dec_carry, feat, reset, **kw)
         inp = (
-            obs["elapsed_time"][..., None]
+            self._encode_time(obs["elapsed_time"])
             if self.config.open_loop
             else self.feat2tensor(feat)
         )
@@ -242,6 +260,28 @@ class Agent(embodied.jax.Agent):
                 )
             )
         return carry, act, out
+
+    def _encode_time(self, elapsed: Any) -> Any:
+        """Encode elapsed seconds with logarithmically spaced Fourier frequencies.
+
+        Args:
+            elapsed: Episode timestamps in seconds with arbitrary leading dimensions.
+
+        Returns:
+            FP32 features with all sine values followed by all cosine values, or
+            a single scalar time feature when num_frequencies is zero.
+        """
+        elapsed = f32(elapsed)[..., None]
+        if self.config.num_frequencies == 0:
+            return elapsed
+        frequencies = jnp.geomspace(
+            self.config.min_frequency,
+            self.config.max_frequency,
+            self.config.num_frequencies,
+            dtype=f32,
+        )
+        phase = f32(2 * jnp.pi) * elapsed * frequencies
+        return jnp.concatenate([jnp.sin(phase), jnp.cos(phase)], axis=-1)
 
     def train(self, carry: Any, data: Any) -> tuple[Any, ...]:
         """Train state.
@@ -325,7 +365,7 @@ class Agent(embodied.jax.Agent):
         starts = self.dyn.starts(dyn_entries, dyn_carry, K)
         if self.config.open_loop:
             imgtime = imagination_times(obs, K, H)
-            policy = self.pol(imgtime[..., None], 2)
+            policy = self.pol(self._encode_time(imgtime), 2)
             imgact = sample(policy)
             actions = jax.tree.map(lambda x: x[:, :-1], imgact)
             _, imgfeat, _ = self.dyn.imagine(starts, actions, H, training)

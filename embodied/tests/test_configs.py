@@ -20,3 +20,13 @@ def test_run_args_declare_the_resume_regex() -> None:
     assert (
         args.from_checkpoint_regex == ""
     ), "parallel/train pass it to agent.load; empty loads every parameter"
+
+
+def test_fourier_time_defaults() -> None:
+    """Verify the open-loop encoding defaults and scalar compatibility flag."""
+    configs = yaml.YAML(typ="safe").load(CONFIGS.read_text())
+    config = elements.Config(configs["defaults"])
+    assert config.agent.num_frequencies == 10, config.agent.num_frequencies
+    assert config.agent.min_frequency == 1 / 60, config.agent.min_frequency
+    assert config.agent.max_frequency == 15.0, config.agent.max_frequency
+    assert not config.agent.open_loop, "Closed loop remains the default."
