@@ -174,19 +174,8 @@ python -m pytest embodied/tests/test_configs.py embodied/tests/test_from_gym.py 
 
 ## Open-loop actor (`agent.open_loop`)
 
-Set `agent.open_loop: True` (`dreamerv3/configs.yaml`, default `False`) or
-pass `--agent.open_loop True`. The actor receives only `elapsed_time`, the
-elapsed episode time in seconds. If the environment does not provide it,
-`EpisodeTime` (`embodied/core/wrappers.py`) measures it using a monotonic
-clock starting at the first observation. Elapsed time is an ordinary
-observation for the encoder and decoder, and the critic remains
-latent-conditioned.
-
-Imagination (`dreamerv3/agent.py`) starts at the recorded timestamp and
-reuses contiguous positive, finite time increments from the same episode,
-repeating them cyclically to fill the horizon. If no future increment is
-available, it repeats the latest valid same-episode increment or the batch
-mean, using zero if none exists.
-
-The actor uses FP32 to preserve subsecond timing precision as elapsed time
-increases. At 128 seconds, BF16 timestamp resolution is 1 second.
+When enabled, the actor receives only elapsed episode time in seconds,
+encoded in FP32 using sine and cosine features at `agent.num_frequencies`
+logarithmically spaced frequencies between `agent.min_frequency` and
+`agent.max_frequency`. If `agent.num_frequencies: 0`, elapsed time is
+used directly. The encoder, decoder, critic, and world model remain unchanged.
